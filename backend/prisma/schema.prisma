@@ -1,0 +1,46 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String       @id @default(uuid())
+  email         String       @unique
+  passwordHash  String       @map("password_hash")
+  role          UserRole     @default(REQUESTOR)
+  createdAt     DateTime     @default(now()) @map("created_at")
+  submissions   Submission[]
+
+  @@map("users")
+}
+
+model Submission {
+  id                String             @id @default(uuid())
+  requestorId       String             @map("requestor_id")
+  requestor         User               @relation(fields: [requestorId], references: [id])
+  status            SubmissionStatus   @default(PENDING_EXTRACTION)
+  filePath          String             @map("file_path")
+  originalFilename  String             @map("original_filename")
+  createdAt         DateTime           @default(now()) @map("created_at")
+  updatedAt         DateTime           @updatedAt @map("updated_at")
+  extractedData     Json?              @map("extracted_data")
+  complianceResult  Json?              @map("compliance_result")
+
+  @@map("submissions")
+}
+
+enum UserRole {
+  REQUESTOR
+  APPROVER
+  COMPLIANCE_OFFICER
+}
+
+enum SubmissionStatus {
+  PENDING_EXTRACTION
+  COMPLETED
+  FAILED
+}

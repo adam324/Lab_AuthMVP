@@ -1,0 +1,43 @@
+{
+  "summary": "Backend pytest suite: 17/17 PASS covering health, auth (seed/login/register + duplicates/validation), submissions (upload of all 3 fixture PDFs producing correct WARN/BLOCKED/COMPLIANCE_REVIEW with capital_equipment/quote_requirement/formal_rfp/export_control flags), JWT gate (401), file-type rejection (400), list (own only), detail (200), and cross-user ACL (REQUESTOR-A=403, APPROVER=200). Frontend E2E covered: / -> /login redirect, register page render, register-flow auto-login -> /submit with navbar rendering correct email+REQUESTOR role, pilot login, submit clean PDF -> /results/:id showing 'Proceed with Caution' WARN badge + capital_equipment flag + 2 CFR 200.313 citation + $18,500 total. TWO frontend issues found: (1) CRITICAL infinite-render loop after sign-out and (2) backend returned 500 'Failed to process submission' on a repeat upload of clean_compliant.pdf (matches the pre-existing pdf-parse flake noted by main agent).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/submissions", "issue": "Intermittent 500 'Failed to process submission' when uploading the same PDF twice in the same session (matches the documented pdf-parse library flakiness). Reproduced once during UI testing (second upload of clean_compliant.pdf). All 3 fixture PDFs parsed successfully on a clean session via pytest."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "App.tsx routing / useAuth", "issue": "CRITICAL — After clicking [data-testid=navbar-signout-button], React logs hundreds of 'Maximum update depth exceeded' warnings originating from <Navigate> in react-router-dom. Page becomes unresponsive: subsequent waits for [data-testid=login-page] and [data-testid=login-to-register-link] time out. First sign-out in a fresh browser tab worked once (STEP 4 in earlier run), but the second cycle (signout after navigating through /results -> /submit -> /results) consistently triggers the loop. Strongly suggests an unconditional <Navigate> rendered while auth state is still settling, or a useEffect in useAuth that calls setState on every render. Reproduce by: login -> submit -> view results -> click 'New Request' -> submit again -> sign out.", "selector": "[data-testid=navbar-signout-button]", "priority": "CRITICAL"}
+    ],
+    "integration_issues": [
+      {"flow": "Repeat-submit ITAR (same session, second upload)", "issue": "POST /api/submissions returned 500 'Failed to process submission' on the second upload of clean_compliant.pdf within the same browser session. Likely pdf-parse flake (main agent flagged this). Suggest catching/retrying or surfacing extraction failure as 422 with a clearer user-facing message instead of 500.", "affected_selectors": ["[data-testid=submit-error-message]"]}
+    ],
+    "design_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/backend_test.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "FIX (HIGH): Eliminate the 'Maximum update depth exceeded' loop triggered after sign-out. Inspect /app/frontend/src/hooks/useAuth.ts and /app/frontend/src/App.tsx — likely an unconditional <Navigate> being re-rendered, or a useEffect that calls setUser/setToken on every render (missing/incorrect dependency array, or storage listener that fires on its own write).",
+    "FIX (MEDIUM): Wrap the pdf-parse extractRawText call in a retry-once or return 422 'Could not parse PDF' instead of 500 when pdf-parse throws. Currently surfaces as a generic 'Failed to process submission' toast.",
+    "NICE-TO-HAVE: Add the React Router future flags ({v7_startTransition:true, v7_relativeSplatPath:true}) on the BrowserRouter to silence the two startup warnings."
+  ],
+  "critical_code_review_comments": [
+    "App.tsx / useAuth.ts: re-render loop after auth state transition is the highest-priority defect — sign-out works once, then breaks subsequent navigation. The repeated <Navigate> in the stack trace indicates a guarded route is unconditionally redirecting on every render cycle.",
+    "submissions.ts POST /: catch-all returns 500 with no detail; pdf-parse errors should be classified as 422 (client-recoverable) vs 500 (server fault) so the UI can show a meaningful retry hint.",
+    "ResultsPage shows human-readable badge labels ('Proceed with Caution', 'Blocked — Action Required', 'Compliance Officer Review Required') which is great UX, but the raw enum (WARN/BLOCKED/COMPLIANCE_REVIEW) is not exposed via a data attribute on the badge — tests have to match human strings. Consider adding data-status={overall_status} on [data-testid=results-status-badge] for stable test assertions.",
+    "/api/auth/seed: idempotency check uses prisma.user.count() > 0. If anyone registers via /register before /seed is ever called, the pilot users will NEVER be created. Acceptable for this MVP but worth a comment in code."
+  ],
+  "updated_files": [
+    "/app/backend/tests/backend_test.py (new — 17 tests, pytest-style, all passing)"
+  ],
+  "success_rate": {"backend": "100% (17/17)", "frontend": "75% — core flows pass (redirect, register, login, submit-clean, results render with correct WARN + capital_equipment + $18,500 + CFR citation). Blocked by sign-out infinite render bug from completing the full multi-cycle suite."},
+  "test_credentials": "requestor@labauth.dev / LabAuth2026!  (REQUESTOR), approver@labauth.dev / LabAuth2026! (APPROVER) — already seeded. test_credentials.md is present and accurate.",
+  "seed_data_creation": "Backend tests register several TEST_-prefixed users via /api/auth/register (TEST_user_*, TEST_dup_*, TEST_short_*, TEST_userB_*, TEST_ui_*, TEST_ui2_*). They persist in Postgres. Suggest a cleanup endpoint or DELETE WHERE email LIKE 'TEST_%' in a teardown fixture for future iterations.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "Backend is solid (17/17). When retesting frontend after the signout fix: (1) run /app/backend/tests/backend_test.py first as smoke test; (2) The status badge shows human-readable labels not raw enum — assert on 'Proceed with Caution' / 'Blocked — Action Required' / 'Compliance Officer Review Required'; (3) Reproduce signout loop with the multi-cycle flow: register -> submit -> results -> 'New Request' -> submit again -> results -> sign out. Watch console for 'Maximum update depth exceeded'. Once fixed, the BLOCKED PDF scenarios (blocked_quote_requirement.pdf -> red badge + quote_requirement flag; large_rfp.pdf -> red badge + formal_rfp flag) still need UI verification — backend confirms they work but I did not click through both in the UI.",
+  "rca of the issue": "Infinite render loop after sign-out: console stack trace points to <Navigate> from react-router-dom being rendered inside a route guard that has a useEffect or derived state which calls setState on every render. After sign-out clears the token, the guard renders <Navigate to=\"/login\" replace />, but something on /login (likely useAuth subscribing to localStorage 'storage' event or an effect with [user] dependency that always returns a new object) re-triggers the parent route, which re-renders the <Navigate>, ad infinitum. Mitigation: (a) memoize the user object returned by useAuth (useMemo) so referential equality holds; (b) ensure useEffect dependencies in useAuth do not include freshly-constructed objects; (c) confirm only one source of truth writes to localStorage and the storage event listener ignores writes from the same tab."
+}
