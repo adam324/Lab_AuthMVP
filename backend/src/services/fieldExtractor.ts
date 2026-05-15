@@ -1,29 +1,116 @@
 import { ExtractedData, DocumentType } from "../sharedTypes";
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+// ─── Pre-normalisation ────────────────────────────────────────────────────────
 
 /**
- * Searches for a pattern in text and returns the first capture group,
- * trimmed, or null if not found.
+ * Normalises raw PDF text so the regex patterns can work reliably:
+ *  - Collapses runs of inline whitespace (spaces/tabs) within a line into a
+ *    single space. Many PDFs render letter-spaced text as words separated by
+ *    multiple spaces (e.g. "Laboratory  Equipment", "City  Research  Institute").
+ *  - Trims each line.
+ *  - Preserves newlines so multi-line patterns (justification, doc detection)
+ *    still work.
  */
+function normalize(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .join("\n");
+}
+
+/**
+ * Captured values from "Label: value" patterns frequently include trailing
+ * sibling labels when multiple fields share one line. For example:
+ *   "Vendor: OptiView Inc. Address: 456 Main St Quote Number: QV-001"
+ * We want vendor = "OptiView Inc.", not the whole tail. This helper trims at
+ * the first occurrence of a known label phrase followed by ":".
+ *
+ * Using a known-label list avoids accidentally trimming valid value words
+ * that happen to be capitalized (e.g. "Microscope Model X-1000").
+ */
+const KNOWN_TRAILING_LABELS = [
+  // Multi-word labels first so they win over their suffixes
+  "Grant End Date",
+  "Period of Performance",
+  "Budget Period End",
+  "Project End Date",
+  "Expiration Date",
+  "End Date",
+  "Item Description",
+  "Equipment Description",
+  "Item Category",
+  "Equipment Category",
+  "Equipment Type",
+  "Item Number",
+  "Quote Number",
+  "Grant Number",
+  "Award Number",
+  "Requisition Number",
+  "PO Number",
+  "Delivery Estimate",
+  "Estimated Delivery",
+  "Delivery Date",
+  "Expected Delivery",
+  "Lead Time",
+  "Total Amount",
+  "Total Cost",
+  "Total Price",
+  "Grand Total",
+  "Unit Price",
+  "Amount Requested",
+  "Principal Investigator",
+  "Subject",
+  // Single-word labels
+  "Address",
+  "Vendor",
+  "Supplier",
+  "Department",
+  "Institution",
+  "University",
+  "College",
+  "Organization",
+  "Category",
+  "Type",
+  "Date",
+  "From",
+  "To",
+  "Description",
+  "Item",
+  "Equipment",
+  "Product",
+  "PI",
+  "Investigator",
+  "Researcher",
+  "Quantity",
+  "Price",
+];
+
+function stripTrailingLabels(s: string): string {
+  let earliest = -1;
+  for (const label of KNOWN_TRAILING_LABELS) {
+    const re = new RegExp(`\\s+${label.replace(/ /g, "\\s+")}\\s*:`, "i");
+    const m = s.match(re);
+    if (m && m.index !== undefined) {
+      if (earliest === -1 || m.index < earliest) earliest = m.index;
+    }
+  }
+  if (earliest === -1) return s.trim();
+  return s.slice(0, earliest).trim();
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
 function capture(text: string, pattern: RegExp): string | null {
   const match = text.match(pattern);
   return match?.[1]?.trim() ?? null;
 }
 
-/**
- * Parses a dollar amount string like "$12,345.67" or "12345.67" into a number.
- */
 function parseDollarAmount(raw: string): number | null {
   const cleaned = raw.replace(/[$,\s]/g, "");
   const value = parseFloat(cleaned);
   return isNaN(value) ? null : value;
 }
 
-/**
- * Attempts to normalise a date string into ISO YYYY-MM-DD format.
- * Handles common US formats: MM/DD/YYYY, Month DD YYYY, YYYY-MM-DD.
- */
 function normaliseDate(raw: string): string | null {
   if (!raw) return null;
 
@@ -71,6 +158,7 @@ const DOCUMENT_TYPE_PATTERNS: Record<DocumentType, RegExp[]> = {
     /\bRFQ\b/i,
     /quote\s+#?\s*\d+/i,
     /proposal\s+#?\s*\d+/i,
+    /quote\s+number/i,
   ],
   grant_budget: [
     /grant\s+budget/i,
@@ -119,107 +207,94 @@ function computeMissingDocuments(found: DocumentType[]): DocumentType[] {
 function computeCompletenessScore(
   extracted: Partial<ExtractedData>,
   found: DocumentType[],
-  missing: DocumentType[]
+  _missing: DocumentType[]
 ): number {
-  // 50 points for required documents being present
   const docScore = Math.round((found.length / 4) * 50);
-
-  // 50 points for core fields being populated
   const coreFields: Array<keyof ExtractedData> = [
     "vendor_name", "item_description", "total_amount",
     "grant_number", "grant_pi", "grant_end_date",
   ];
   const filledFields = coreFields.filter((f) => extracted[f] != null).length;
   const fieldScore = Math.round((filledFields / coreFields.length) * 50);
-
   return docScore + fieldScore;
 }
 
 // ─── Vendor Count ─────────────────────────────────────────────────────────────
 
-/**
- * Estimates the number of distinct vendor quotes by counting quote/proposal
- * headers and unique vendor name patterns in the text.
- */
 function estimateVendorCount(text: string): number {
-  // Count explicit quote numbering (Quote 1, Quote 2, Vendor Quote #3, etc.)
   const numberedMatches = text.match(/(?:vendor\s+)?quote\s*#?\s*(\d+)/gi) ?? [];
   const numberedSet = new Set(numberedMatches.map((m) => m.toLowerCase()));
   if (numberedSet.size >= 2) return numberedSet.size;
 
-  // Fall back to counting "From:" or "Submitted by:" blocks as vendor separators
   const fromMatches = text.match(/^From:\s*.+$/gim) ?? [];
   if (fromMatches.length >= 2) return fromMatches.length;
 
-  // If a sole-source justification is present, vendor count is 1
   if (/sole[\s-]source|single[\s-]source/i.test(text)) return 1;
-
-  // Default: assume 1 if we cannot determine
   return 1;
 }
 
 // ─── Field Extraction Patterns ────────────────────────────────────────────────
 
 const PATTERNS = {
-  // Vendor name: look for "Vendor:", "Supplier:", "From:", "Company:" labels
   vendor_name: [
-    /(?:vendor|supplier|company|from)\s*:\s*([^\n\r,]+)/i,
-    /(?:submitted\s+by|prepared\s+by)\s*:\s*([^\n\r,]+)/i,
+    /\b(?:vendor|supplier|company|seller|from)\s*:\s*([^\n]+)/i,
+    /\b(?:submitted\s+by|prepared\s+by)\s*:\s*([^\n]+)/i,
   ],
 
-  // Item description: look for "Item:", "Description:", "Equipment:", "Product:"
+  // Specific labels first so they don't get swallowed by the generic ones
   item_description: [
-    /(?:item|equipment|product|description)\s*:\s*([^\n\r]+)/i,
-    /(?:item\s+description|equipment\s+description)\s*:\s*([^\n\r]+)/i,
+    /\b(?:item\s+description|equipment\s+description|description\s+of\s+item)\s*:\s*([^\n]+)/i,
+    /\b(?:item|equipment|product|description)\s*:\s*([^\n]+)/i,
   ],
 
-  // Item category: common lab equipment categories
   item_category: [
-    /(?:category|type|equipment\s+type)\s*:\s*([^\n\r,]+)/i,
+    /\b(?:item\s+category|equipment\s+type|equipment\s+category|category|type)\s*:\s*([^\n]+)/i,
   ],
 
-  // Total amount: look for "Total:", "Amount:", "Total Cost:", "Grand Total:"
+  // Order matters: explicit "Total ..." labels first, "Unit Price" only as
+  // fallback, and a bare $ amount as last resort.
   total_amount: [
-    /(?:total\s+(?:cost|amount|price)|grand\s+total|amount\s+requested)\s*:?\s*\$?([\d,]+(?:\.\d{2})?)/i,
-    /\$\s*([\d,]+(?:\.\d{2})?)\s*(?:USD|dollars?)?(?:\s*total)?/i,
+    // Multi-word total labels with optional whitespace (incl. newline) between
+    // label and value, optional $ sign, decimal optional.
+    /\b(?:total\s+amount|totalamount|total\s+cost|total\s+price|grand\s+total|amount\s+requested|amount\s+due|extended\s+price|line\s+total|subtotal)\s*:?\s*\$?\s*([\d,]+(?:\.\d{1,2})?)/i,
+    // Unit price as fallback (single-item POs commonly omit a separate total)
+    /\b(?:unit\s+price|price\s+per\s+unit)\s*:?\s*\$?\s*([\d,]+(?:\.\d{1,2})?)/i,
+    // Bare "$ 12,345.67" pattern as last resort
+    /\$\s*([\d,]+(?:\.\d{2}))\s*(?:USD|dollars?)?/i,
   ],
 
-  // Grant number: NIH-style R01, R21, P01, U01, etc. or generic "Grant #"
   grant_number: [
-    /\b([A-Z]\d{2}[A-Z]{2}\d{6}(?:-\d{2}[A-Z]\d)?)\b/,  // e.g. R01GM145823
-    /(?:grant\s*(?:number|#|no\.?)|award\s*(?:number|#|no\.?))\s*:?\s*([A-Z0-9\-]+)/i,
+    /\b([A-Z]\d{2}[A-Z]{2}\d{6}(?:-\d{2}[A-Z]\d)?)\b/,
+    /\b(?:grant\s*(?:number|#|no\.?)|award\s*(?:number|#|no\.?))\s*:?\s*([A-Z0-9\-]+)/i,
   ],
 
-  // PI name
   grant_pi: [
-    /(?:principal\s+investigator|PI|P\.I\.)\s*:?\s*(?:Dr\.?\s*|Prof\.?\s*)?([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)/,
-    /(?:investigator|researcher)\s*:\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)/,
+    // Match the label (mixed-case spelled out) with optional "(PI)" parenthetical
+    // and optional title (Dr/Prof/etc). Limit the name to "First [M.] Last"
+    // (2 words + optional middle initial) so trailing labels like "Institution"
+    // don't get swallowed.
+    /(?:[Pp]rincipal\s+[Ii]nvestigator|\b[Pp]\.?\s*[Ii]\.?\b)\s*(?:\([^)]+\))?\s*:\s*(?:Dr\.?\s*|Prof\.?\s*|Professor\s+|Mr\.?\s*|Ms\.?\s*|Mrs\.?\s*)?([A-Z][a-z]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]+)/,
+    /\b(?:investigator|researcher)\s*:\s*(?:Dr\.?\s*|Prof\.?\s*)?([A-Z][a-z]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]+)/i,
   ],
 
-  // Grant end date
   grant_end_date: [
-    /(?:grant\s+end\s+date|project\s+end\s+date|period\s+of\s+performance\s+end|budget\s+period\s+end)\s*:?\s*([A-Za-z0-9\/\s,]+\d{4})/i,
-    /(?:end\s+date|expiration\s+date)\s*:?\s*(\d{1,2}\/\d{1,2}\/\d{4})/i,
+    /\b(?:grant\s+end\s+date|project\s+end\s+date|period\s+of\s+performance\s+end|budget\s+period\s+end)\s*:?\s*([A-Za-z0-9\/\s,]+\d{4})/i,
+    /\b(?:end\s+date|expiration\s+date)\s*:?\s*(\d{1,2}\/\d{1,2}\/\d{4})/i,
   ],
 
-  // Institution
   institution: [
-    /(?:institution|university|college|institute|organization)\s*:\s*([^\n\r,]+)/i,
-    /(?:recipient\s+organization)\s*:\s*([^\n\r,]+)/i,
+    /\b(?:institution|university|college|organization|recipient\s+organization)\s*:\s*([^\n]+)/i,
   ],
 
-  // Department
   department: [
-    /(?:department|dept\.?|division|school)\s*:\s*([^\n\r,]+)/i,
+    /\b(?:department|dept\.?|division|school)\s*:\s*([^\n]+)/i,
   ],
 
-  // Delivery estimate
   delivery_estimate: [
-    /(?:estimated\s+delivery|delivery\s+date|lead\s+time|expected\s+delivery)\s*:?\s*([A-Za-z0-9\/\s,\-]+\d{4})/i,
-    /(?:ship(?:ping)?\s+date|arrival\s+date)\s*:?\s*(\d{1,2}\/\d{1,2}\/\d{4})/i,
+    /\b(?:delivery\s+estimate|estimated\s+delivery|delivery\s+date|expected\s+delivery|lead\s+time)\s*:?\s*([A-Za-z0-9\/\s,\-]+\d{4})/i,
+    /\b(?:ship(?:ping)?\s+date|arrival\s+date)\s*:?\s*(\d{1,2}\/\d{1,2}\/\d{4})/i,
   ],
 
-  // Justification text block (grab up to 2000 chars after the justification header)
   justification_text: [
     /(?:justification|scientific\s+justification|pi\s+memo|equipment\s+justification)\s*:?\s*\n([\s\S]{50,2000}?)(?:\n\n|\n[A-Z]|\z)/i,
   ],
@@ -233,47 +308,64 @@ function extractField(text: string, patterns: RegExp[]): string | null {
   return null;
 }
 
+// Fields that often share a line with siblings and need trailing-label cleanup
+const STRIP_TRAILING_LABELS_FOR = new Set([
+  "vendor_name",
+  "item_description",
+  "item_category",
+  "institution",
+  "department",
+]);
+
+function extractAndClean(
+  text: string,
+  field: keyof typeof PATTERNS,
+): string | null {
+  const raw = extractField(text, PATTERNS[field]);
+  if (!raw) return null;
+  return STRIP_TRAILING_LABELS_FOR.has(field) ? stripTrailingLabels(raw) : raw;
+}
+
 // ─── Main Extraction Function ─────────────────────────────────────────────────
 
-/**
- * Takes the raw text of a procurement PDF and returns a structured
- * ExtractedData object. All logic is deterministic — no LLMs, no cloud APIs.
- *
- * Self-attestation fields (itar_ear_flagged, in_original_budget) are always
- * false here; they are set by the requestor on the submission form.
- */
 export function extractFields(
   rawText: string,
   attestation: { itar_ear_flagged: boolean; in_original_budget: boolean }
 ): ExtractedData {
-  const document_types_found = detectDocumentTypes(rawText);
-  const missing_documents = computeMissingDocuments(document_types_found);
-  const vendor_count = estimateVendorCount(rawText);
+  const text = normalize(rawText);
 
-  const rawAmount = extractField(rawText, PATTERNS.total_amount);
+  const document_types_found = detectDocumentTypes(text);
+  const missing_documents = computeMissingDocuments(document_types_found);
+  const vendor_count = estimateVendorCount(text);
+
+  const rawAmount = extractField(text, PATTERNS.total_amount);
   const total_amount = rawAmount ? parseDollarAmount(rawAmount) : null;
 
-  const rawGrantEnd = extractField(rawText, PATTERNS.grant_end_date);
+  const rawGrantEnd = extractField(text, PATTERNS.grant_end_date);
   const grant_end_date = rawGrantEnd ? normaliseDate(rawGrantEnd) : null;
 
-  const rawDelivery = extractField(rawText, PATTERNS.delivery_estimate);
+  const rawDelivery = extractField(text, PATTERNS.delivery_estimate);
   const delivery_estimate = rawDelivery ? normaliseDate(rawDelivery) : null;
 
   const partial: Partial<ExtractedData> = {
-    vendor_name:        extractField(rawText, PATTERNS.vendor_name),
-    item_description:   extractField(rawText, PATTERNS.item_description),
-    item_category:      extractField(rawText, PATTERNS.item_category),
+    vendor_name:        extractAndClean(text, "vendor_name"),
+    item_description:   extractAndClean(text, "item_description"),
+    item_category:      extractAndClean(text, "item_category"),
     total_amount,
-    grant_number:       extractField(rawText, PATTERNS.grant_number),
-    grant_pi:           extractField(rawText, PATTERNS.grant_pi),
+    grant_number:       extractField(text, PATTERNS.grant_number),
+    grant_pi:           extractField(text, PATTERNS.grant_pi),
     grant_end_date,
-    institution:        extractField(rawText, PATTERNS.institution),
-    department:         extractField(rawText, PATTERNS.department),
+    institution:        extractAndClean(text, "institution"),
+    department:         extractAndClean(text, "department"),
     delivery_estimate,
-    justification_text: extractField(rawText, PATTERNS.justification_text),
+    justification_text: extractField(text, PATTERNS.justification_text),
   };
 
-  const completeness_score = computeCompletenessScore(partial, document_types_found, missing_documents);
+  const completeness_score = computeCompletenessScore(
+    partial,
+    document_types_found,
+    missing_documents,
+  );
 
   return {
     vendor_name:          partial.vendor_name ?? null,

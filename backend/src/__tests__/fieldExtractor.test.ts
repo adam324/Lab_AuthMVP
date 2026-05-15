@@ -117,4 +117,70 @@ describe("Field Extractor", () => {
       expect(result.in_original_budget).toBe(false);
     });
   });
+
+  // Regression: pdf-parse produces text with double spaces, on-the-next-line
+  // values, parenthetical "(PI):" labels, and multiple labels per line.
+  describe("Messy real-world PDF text (regression)", () => {
+    // Mirrors the actual extracted text shape from nih_approval_block.pdf
+    const messyText = [
+      "PURCHASE REQUISITION",
+      "Date: May 6, 2026 Requisition Number: PR-2026-0043",
+      "Vendor Quote",
+      "Vendor: OptiView Systems Inc. Address: 456 Optics Blvd, Vision City, NY 10001 Quote",
+      "Number: QV-OPTIVIEW-2026-002 Date: May 1, 2026",
+      "Item Description: Advanced Fluorescence Microscope Model X-1000 Item Category:",
+      "Laboratory  Equipment Unit  Price: ",
+      "35,000.00",
+      "Delivery Estimate: July 1, 2026",
+      "Grant Budget",
+      "Grant Number: R01DK789012 Principal Investigator (PI): Dr. Alex Chen Institution:",
+      "City  Research  Institute Department:  Department  of  Cell  Biology Grant  End  Date:",
+      "December 31, 2027",
+    ].join("\n");
+
+    it("extracts total_amount from 'Unit Price' label when value is on the next line", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.total_amount).toBe(35000);
+    });
+
+    it("extracts delivery_estimate from 'Delivery Estimate:' label", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.delivery_estimate).toBe("2026-07-01");
+    });
+
+    it("extracts grant_end_date even when label and value are on different lines with double spaces", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.grant_end_date).toBe("2027-12-31");
+    });
+
+    it("extracts grant_pi with '(PI):' parenthetical and Dr. title", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.grant_pi).toBe("Alex Chen");
+    });
+
+    it("trims trailing sibling labels from vendor_name", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.vendor_name).toBe("OptiView Systems Inc.");
+    });
+
+    it("trims trailing sibling labels from item_description", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.item_description).toBe("Advanced Fluorescence Microscope Model X-1000");
+    });
+
+    it("collapses double spaces in item_category and trims trailing labels", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.item_category).toBe("Laboratory Equipment");
+    });
+
+    it("extracts institution without swallowing the next 'Department:' label", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.institution).toBe("City Research Institute");
+    });
+
+    it("extracts department and stops at the next 'Grant End Date:' label", () => {
+      const r = extractFields(messyText, { itar_ear_flagged: false, in_original_budget: false });
+      expect(r.department).toBe("Department of Cell Biology");
+    });
+  });
 });
