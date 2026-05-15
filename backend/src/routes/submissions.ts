@@ -47,7 +47,25 @@ submissionsRouter.post(
 
     try {
       // ── Phase 1: Extract ──────────────────────────────────────────────────
-      const { text } = await extractRawText(req.file.path);
+      let text: string;
+      try {
+        const raw = await extractRawText(req.file.path);
+        text = raw.text;
+      } catch (parseErr) {
+        await prisma.submission.update({
+          where: { id: submission.id },
+          data: { status: "FAILED" },
+        });
+        const detail =
+          parseErr instanceof Error ? parseErr.message : "Unknown error";
+        console.error("PDF parse error:", detail);
+        res.status(422).json({
+          success: false,
+          error:
+            "Could not parse this PDF. The file may be corrupted, password-protected, or scanned without OCR. Please try a different file.",
+        });
+        return;
+      }
       const raw = extractFields(text, { itar_ear_flagged, in_original_budget });
 
       // Validate extracted data against schema

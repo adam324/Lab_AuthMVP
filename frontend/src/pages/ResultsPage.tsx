@@ -30,6 +30,7 @@ function StatusBadge({ status }: { status: string }) {
         STATUS_STYLES[status] ?? "bg-gray-100 text-gray-800"
       }`}
       data-testid="results-status-badge"
+      data-status={status}
     >
       {STATUS_LABELS[status] ?? status}
     </span>
